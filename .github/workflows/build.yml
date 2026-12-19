@@ -447,7 +447,7 @@ jobs:
         working-directory: ${{ github.workspace }}/kernel/common
         run: |
           python3 - << 'PYEOF'
-          import sys
+          import re, sys
 
           path = "kernel/sched/core.c"
           with open(path, "r") as f:
@@ -461,7 +461,8 @@ jobs:
           if anchor1 not in s:
               sys.exit("ERROR: anchor1 not found")
 
-          sysctl_block = """static int oneios_cpu_remap;
+          sysctl_block = """#include <linux/sysctl.h>
+          static int oneios_cpu_remap;
           static int oneios_remap_min = 0;
           static int oneios_remap_max = 1;
 
@@ -489,12 +490,13 @@ jobs:
           s = s.replace(anchor1, sysctl_block + anchor1, 1)
 
           idx = s.index(anchor1)
-          anchor2 = "retval = sched_setaffinity(pid, new_mask);"
-          pos = s.find(anchor2, idx)
-          if pos == -1:
+          head, tail = s[:idx], s[idx:]
+          pat = re.compile(r"if\s*\(retval\s*==\s*0\)\s*retval\s*=\s*sched_setaffinity\(pid,\s*new_mask\);")
+          if not pat.search(tail):
               sys.exit("ERROR: anchor2 not found")
 
-          remap_block = """if (unlikely(READ_ONCE(oneios_cpu_remap))) {
+          repl = """if (retval == 0) {
+          \t\tif (unlikely(READ_ONCE(oneios_cpu_remap))) {
           \t\t\tcpumask_t remapped;
           \t\t\tint cpu;
           \t\t\tcpumask_clear(&remapped);
@@ -506,11 +508,12 @@ jobs:
           \t\t\t}
           \t\t\tcpumask_copy(new_mask, &remapped);
           \t\t}
-          \t\t"""
-          s = s[:pos] + remap_block + s[pos:]
+          \t\tretval = sched_setaffinity(pid, new_mask);
+          \t}"""
+          tail = pat.sub(repl, tail, count=1)
 
           with open(path, "w") as f:
-              f.write(s)
+              f.write(head + tail)
           print("Patch applied cleanly!")
           PYEOF
 
