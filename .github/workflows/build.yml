@@ -441,6 +441,78 @@ jobs:
         with:
           version: ${{ inputs.version }}
           allow_version_mismatch: true
+          
+      - name: Patch OneiOS CPU remap
+        shell: bash
+        working-directory: ${{ github.workspace }}/kernel/common
+        run: |
+          python3 - << 'PYEOF'
+          import sys
+
+          path = "kernel/sched/core.c"
+          with open(path, "r") as f:
+              s = f.read()
+
+          if "oneios_cpu_remap" in s:
+              print("Already patched")
+              sys.exit(0)
+
+          anchor1 = "SYSCALL_DEFINE3(sched_setaffinity,"
+          if anchor1 not in s:
+              sys.exit("ERROR: anchor1 not found")
+
+          sysctl_block = """static int oneios_cpu_remap;
+          static int oneios_remap_min = 0;
+          static int oneios_remap_max = 1;
+
+          static struct ctl_table oneios_remap_table[] = {
+          \t{
+          \t\t.procname\t= "oneios_cpu_remap",
+          \t\t.data\t\t= &oneios_cpu_remap,
+          \t\t.maxlen\t\t= sizeof(int),
+          \t\t.mode\t\t= 0600,
+          \t\t.proc_handler\t= proc_dointvec_minmax,
+          \t\t.extra1\t\t= &oneios_remap_min,
+          \t\t.extra2\t\t= &oneios_remap_max,
+          \t},
+          \t{}
+          };
+
+          static int __init oneios_remap_init(void)
+          {
+          \tregister_sysctl("kernel", oneios_remap_table);
+          \treturn 0;
+          }
+          late_initcall(oneios_remap_init);
+
+          """
+          s = s.replace(anchor1, sysctl_block + anchor1, 1)
+
+          idx = s.index(anchor1)
+          anchor2 = "retval = sched_setaffinity(pid, new_mask);"
+          pos = s.find(anchor2, idx)
+          if pos == -1:
+              sys.exit("ERROR: anchor2 not found")
+
+          remap_block = """if (unlikely(READ_ONCE(oneios_cpu_remap))) {
+          \t\t\tcpumask_t remapped;
+          \t\t\tint cpu;
+          \t\t\tcpumask_clear(&remapped);
+          \t\t\tfor_each_cpu(cpu, new_mask) {
+          \t\t\t\tif (cpu < 8)
+          \t\t\t\t\tcpumask_set_cpu(7 - cpu, &remapped);
+          \t\t\t\telse
+          \t\t\t\t\tcpumask_set_cpu(cpu, &remapped);
+          \t\t\t}
+          \t\t\tcpumask_copy(new_mask, &remapped);
+          \t\t}
+          \t\t"""
+          s = s[:pos] + remap_block + s[pos:]
+
+          with open(path, "w") as f:
+              f.write(s)
+          print("Patch applied cleanly!")
+          PYEOF
 
       - name: Build Normal Kernel
         env:
